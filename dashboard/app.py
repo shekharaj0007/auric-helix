@@ -22,7 +22,7 @@ from src.control.supervisor import decide, eta_seconds, limits_from_result
 from src.control.stop_log import record_from_result, write_stop_record
 from src.control.stop_report import save_stop_pdf
 from src.acquisition.cycle_signal import read_cycle_signal
-from src.acquisition.bridge_client import bridge_event, bridge_status
+from src.acquisition.bridge_client import bridge_event, bridge_status, mill_base
 
 st.set_page_config(
     page_title="Machining Integrity Monitor",
@@ -37,6 +37,8 @@ GRID = "#2A2F38"
 FONT = "#D6DCE6"
 FORGE_URL = "https://temporary-speedy-azure-d4iojfc.vercel.app"
 LOCAL_MILL = "http://127.0.0.1:8766/"
+# Capture the Render-injected mill URL before the sidebar can overwrite it.
+_BOOT_MILL = (os.environ.get("FORGEMILL_URL") or "").strip()
 
 
 def _on_cloud() -> bool:
@@ -50,17 +52,24 @@ def _on_cloud() -> bool:
     )
 
 
+def _loopback_mill(url: str) -> bool:
+    u = (url or "").lower()
+    return "127.0.0.1" in u or "localhost" in u or "0.0.0.0" in u
+
+
 def _paired_mill_url() -> str:
-    raw = (os.environ.get("FORGEMILL_URL") or "").strip()
-    if not raw:
+    raw = (_BOOT_MILL or os.environ.get("FORGEMILL_URL") or "").strip()
+    if not raw or (_on_cloud() and _loopback_mill(raw)):
         return ""
     return raw if raw.endswith("/") else raw + "/"
 
 
 def _forge_http_url(raw: str | None) -> str:
     paired = _paired_mill_url()
-    url = (raw or "").strip() or paired or LOCAL_MILL
-    if "vercel.app" in url:
+    url = (raw or "").strip()
+    if not url or "vercel.app" in url or (_on_cloud() and _loopback_mill(url)):
+        url = paired or (LOCAL_MILL if not _on_cloud() else paired)
+    if not url:
         return paired or LOCAL_MILL
     return url if url.endswith("/") else url + "/"
 
@@ -86,7 +95,15 @@ def _http_mill_commands(cfg: dict) -> None:
             f"{mill.get('detail') or ''}"
         )
     else:
-        st.warning("HTTP mill not connected. Keep `python scripts/cnc_bridge.py` running on :8766.")
+        mill_url = mill_base()
+        if _on_cloud():
+            st.warning(
+                f"HTTP mill not connected at `{mill_url}`. "
+                "Open the ForgeMill site so it wakes, then press **Refresh**."
+            )
+            st.link_button("Open ForgeMill", mill_url, width="stretch")
+        else:
+            st.warning("HTTP mill not connected. Keep `python scripts/cnc_bridge.py` running on :8766.")
         return
     c1, c2, c3 = st.columns(3)
     if c1.button("Cycle start", type="primary", width="stretch", key="http_cycle_start"):
@@ -986,15 +1003,22 @@ def main() -> None:
         st.sidebar.caption("Cloud host has no mill URL — set FORGEMILL_URL or keep simulator.")
     com_port = st.sidebar.text_input("Serial port", cfg["acquisition"].get("serial_port", "COM3"))
     baud = st.sidebar.number_input("Baud rate", value=int(cfg["acquisition"].get("serial_baud", 115200)), step=100)
+    paired_mill = _paired_mill_url()
+    if paired_mill:
+        prev_url = str(st.session_state.get("cnc_url_restore") or "")
+        if not prev_url or _loopback_mill(prev_url):
+            st.session_state.cnc_url_restore = paired_mill
     http_url = st.sidebar.text_input(
         "ForgeMill HTTP URL",
         _forge_http_url(cfg["acquisition"].get("http_url")),
         key="cnc_url_restore",
-        help="Local hooked mill. Default http://127.0.0.1:8766/ is shown inside this monitor.",
+        help="Hooked mill URL. On Render this is the live ForgeMill service, not localhost.",
     )
     http_url = _forge_http_url(http_url)
-    if http_url:
+    if http_url and not (_on_cloud() and _loopback_mill(http_url)):
         os.environ["FORGEMILL_URL"] = http_url.rstrip("/")
+    elif paired_mill:
+        os.environ["FORGEMILL_URL"] = paired_mill.rstrip("/")
     st.sidebar.selectbox(
         "Test G-code (ML)",
         _test_gcode_files(),
@@ -1292,10 +1316,12 @@ def main() -> None:
             _show_stop_record()
             return
         if source_choice == "http":
-            st.info(
-                "HTTP mill is connected on this page. Press **Cycle start** in **Mill commands** above. "
-                "ForgeMill will run, and readings appear here until Hold / Stop / M30."
-            )
+            mill = bridge_status()
+            if mill.get("ok"):
+                st.info(
+                    "HTTP mill is connected on this page. Press **Cycle start** in **Mill commands** above. "
+                    "ForgeMill will run, and readings appear here until Hold / Stop / M30."
+                )
             _show_mill_xyz()
             _show_safety_barriers(str(st.session_state.get("test_gcode") or "Mill default (physics twin)"))
             return
