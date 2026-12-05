@@ -25,7 +25,7 @@ from pathlib import Path
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8766"))
 FORGE = "https://temporary-speedy-azure-d4iojfc.vercel.app"
-MONITOR = os.environ.get("MONITOR_URL", "http://127.0.0.1:8501").rstrip("/")
+MONITOR = (os.environ.get("MONITOR_URL") or "http://127.0.0.1:8501").rstrip("/")
 NTFY = "https://ntfy.sh/btp-forgemill-raj-integrity"
 
 STATE = {
@@ -602,7 +602,9 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Frame-Options"] = "ALLOWALL"
             text = raw.decode("utf-8", "replace")
             incoming = self.headers.get("Host") or f"127.0.0.1:{PORT}"
-            proto = "https" if os.environ.get("RENDER") or "onrender.com" in incoming else "http"
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+            if not proto:
+                proto = "https" if os.environ.get("RENDER") else "http"
             text = text.replace(FORGE, f"{proto}://{incoming}")
             text = re.sub(
                 r'(src="/_next/static/chunks/[^"]+\.js)"',
