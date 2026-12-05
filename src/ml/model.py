@@ -386,8 +386,11 @@ class AdvancedMonitor:
             return False
         import pickle
 
-        with path.open("rb") as handle:
-            payload = pickle.load(handle)
+        try:
+            with path.open("rb") as handle:
+                payload = pickle.load(handle)
+        except Exception:
+            return False
         if payload.get("version", 1) < 3 or "rq" not in payload:
             return False
         self.gmm = payload["gmm"]
