@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,7 +23,6 @@ from src.control.stop_log import record_from_result, write_stop_record
 from src.control.stop_report import save_stop_pdf
 from src.acquisition.cycle_signal import read_cycle_signal
 from src.acquisition.bridge_client import bridge_event, bridge_status
-from src.acquisition.gcode_playback import compile_program, extract_gcode
 
 st.set_page_config(
     page_title="Machining Integrity Monitor",
@@ -36,6 +36,7 @@ PAPER = "#101216"
 GRID = "#2A2F38"
 FONT = "#D6DCE6"
 FORGE_URL = "https://temporary-speedy-azure-d4iojfc.vercel.app"
+LOCAL_MILL = "http://127.0.0.1:8766/"
 
 
 def _on_cloud() -> bool:
@@ -43,9 +44,105 @@ def _on_cloud() -> bool:
         os.environ.get("AURICHELIX_CLOUD")
         or os.environ.get("SPACE_ID")
         or os.environ.get("SPACE_HF_DOMAIN")
+        or os.environ.get("RENDER")
         or Path("/mount/src").exists()
         or Path("/home/appuser").exists()
     )
+
+
+def _paired_mill_url() -> str:
+    raw = (os.environ.get("FORGEMILL_URL") or "").strip()
+    if not raw:
+        return ""
+    return raw if raw.endswith("/") else raw + "/"
+
+
+def _forge_http_url(raw: str | None) -> str:
+    paired = _paired_mill_url()
+    url = (raw or "").strip() or paired or LOCAL_MILL
+    if "vercel.app" in url:
+        return paired or LOCAL_MILL
+    return url if url.endswith("/") else url + "/"
+
+
+def _http_mill_live() -> bool:
+    """Local mill, or a Render mill paired with FORGEMILL_URL."""
+    return (not _on_cloud()) or bool(_paired_mill_url())
+
+
+def _show_forgemill_http(url: str) -> None:
+    st.caption(f"Mill HTTP `{url}` follows Cycle start / Hold / Stop on this monitor.")
+    components.iframe(url, height=380, scrolling=True)
+
+
+def _http_mill_commands(cfg: dict) -> None:
+    mill = bridge_status()
+    linked = bool(mill.get("ok"))
+    st.markdown("**Mill commands** — after Data source = http, command the mill here")
+    if linked:
+        st.caption(
+            f"HTTP connected · {mill.get('status') or 'idle'} · "
+            f"X {_fmt_axis(mill.get('x'))} · Y {_fmt_axis(mill.get('y'))} · Z {_fmt_axis(mill.get('z'))}. "
+            f"{mill.get('detail') or ''}"
+        )
+    else:
+        st.warning("HTTP mill not connected. Keep `python scripts/cnc_bridge.py` running on :8766.")
+        return
+    c1, c2, c3 = st.columns(3)
+    if c1.button("Cycle start", type="primary", width="stretch", key="http_cycle_start"):
+        _start_http_cycle(cfg)
+        st.rerun()
+    if c2.button("Hold", width="stretch", key="http_hold"):
+        bridge_event("want_hold")
+        halt_run("operator hold from monitor")
+        st.rerun()
+    if c3.button("Stop", width="stretch", key="http_stop"):
+        bridge_event("want_stop")
+        halt_run("operator stop from monitor")
+        st.rerun()
+
+
+def _test_gcode_files() -> list[str]:
+    return ["Mill default (physics twin)"] + sorted(p.name for p in (ROOT / "programs").glob("*.nc"))
+
+
+def _read_test_gcode(name: str) -> str | None:
+    if not name or not str(name).endswith(".nc"):
+        return None
+    path = ROOT / "programs" / name
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
+def _start_http_cycle(cfg: dict) -> None:
+    program = _read_test_gcode(str(st.session_state.get("test_gcode") or ""))
+    if program:
+        cfg["gcode_program"] = program
+        try:
+            bridge_event("load_gcode", program=program)
+        except Exception:
+            pass
+        _begin_run(cfg)
+        try:
+            from src.acquisition.gcode_playback import compile_program
+
+            st.session_state.cycle_limit_s = max(
+                sum(seg.duration_s for seg in compile_program(program)), 8.0
+            )
+        except Exception:
+            st.session_state.cycle_limit_s = _mill_cycle_seconds()
+    else:
+        _begin_run(cfg, force_simulator=True)
+        st.session_state.cycle_limit_s = _mill_cycle_seconds()
+    try:
+        bridge_event("want_start", status="CYCLE ON")
+    except Exception:
+        pass
+    st.session_state.cycle_started = True
+    st.session_state.stopped = False
+    st.session_state.cycle_t0 = time.time()
+    st.session_state.stop_xyz = None
 
 
 def _lan_ip() -> str:
@@ -90,6 +187,26 @@ CUSTOM_CSS = """
         color: #FF6B6B;
         font-weight: 800;
         letter-spacing: 0.02em;
+    }
+    .alert-green {
+        background: #0F2A1C;
+        border: 1px solid #3D9A6A;
+        color: #C8F5DC;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin: 8px 0 14px 0;
+        font-weight: 650;
+        font-size: 1.05rem;
+    }
+    .alert-amber {
+        background: #2A2210;
+        border: 1px solid #C48A1A;
+        color: #F3E6B8;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin: 8px 0 14px 0;
+        font-weight: 650;
+        font-size: 1.05rem;
     }
     .muted { color: #8B93A1; font-size: 0.86rem; }
     .panel {
@@ -172,14 +289,222 @@ def machine_status(
     approaching: bool = False,
 ) -> tuple[str, str]:
     if stopped:
+        if _is_safe_complete():
+            return "COMPLETE", "status-ok"
         return "STOPPED", "status-stop"
     if approaching:
         return "RED ALERT", "status-stop"
-    if degraded or regime_id == 3 or probability >= 0.80:
+    if degraded:
         return "SURFACE RISK", "status-bad"
-    if regime_id >= 1 or probability >= 0.35:
-        return "WATCH", "status-warn"
-    return "STABLE", "status-ok"
+    return "NO PROBLEM", "status-ok"
+
+
+def _record_is_complete(rec: dict | None = None) -> bool:
+    rec = rec or {}
+    kind = str(rec.get("stop_kind") or st.session_state.get("stop_kind") or "")
+    reason = str(rec.get("reason") or st.session_state.get("stop_reason") or "").lower()
+    if kind == "hard_stop" or "hard stop" in reason or "automatic hard" in reason:
+        return False
+    if kind == "operator" or "operator hold" in reason or "operator stop" in reason:
+        return False
+    return (
+        kind == "complete"
+        or "machining complete" in reason
+        or "no safety barrier" in reason
+        or "m30" in reason
+        or "program end" in reason
+        or "program complete" in reason
+        or reason.startswith("cycle stop")
+    )
+
+
+def _is_safe_complete() -> bool:
+    return _record_is_complete()
+
+
+def _classify_stop(reason: str) -> str:
+    text = (reason or "").lower()
+    if "hard stop" in text or "automatic hard" in text:
+        return "hard_stop"
+    if "machining complete" in text or "no safety barrier" in text or "program complete" in text:
+        return "complete"
+    if text.startswith("cycle stop") and "hard" not in text:
+        return "complete"
+    if "hold" in text or "operator" in text:
+        return "operator"
+    return "stop"
+
+
+def _session_limit_hits() -> list:
+    control = st.session_state.get("control") or {}
+    limits = control.get("limits") or []
+    hits = []
+    for lim in limits:
+        if not getattr(lim, "enabled", True) or getattr(lim, "key", "") == "risk":
+            continue
+        value = float(getattr(lim, "value", 0.0) or 0.0)
+        stop = float(getattr(lim, "stop_limit", 0.0) or 0.0)
+        if stop > 0 and value >= stop:
+            hits.append(lim)
+    return hits
+
+
+def _problem_stop_reason() -> str | None:
+    """If the live cut is already a problem, return a hard-stop reason instead of 'complete'."""
+    hits = _session_limit_hits()
+    if hits:
+        return "Automatic hard stop: " + "; ".join(
+            f"{lim.label} {lim.value:.3g} {lim.unit} reached hard-stop {lim.stop_limit:.3g} {lim.unit}"
+            for lim in hits
+        )
+    alerts = st.session_state.get("alerts") or []
+    if alerts:
+        worst = max(alerts, key=lambda a: float(a.get("frac") or 0.0))
+        return (
+            "Automatic hard stop: "
+            f"{worst['label']} is at {worst['value']:.3g} "
+            f"({worst['frac']:.0%} of hard stop {worst['stop']:.3g})"
+        )
+    latest = st.session_state.get("latest")
+    if latest is not None and getattr(latest, "degraded", False):
+        return "Automatic hard stop: surface integrity degraded (Ra or VB over specification)"
+    return None
+
+
+_BARRIER_CAPS = {
+    "ra": {"label": "Roughness Ra", "unit": "μm", "fmt": "{:.2f}", "cap": 1.60},
+    "vb": {"label": "Flank wear VB", "unit": "mm", "fmt": "{:.3f}", "cap": 0.30},
+    "rate": {"label": "Wear rate", "unit": "μm/s", "fmt": "{:.1f}", "cap": 22.0},
+    "temp": {"label": "Temperature", "unit": "°C", "fmt": "{:.1f}", "cap": 58.0},
+    "vib": {"label": "Vibration RMS", "unit": "g", "fmt": "{:.2f}", "cap": 1.60},
+    "force": {"label": "Force RMS", "unit": "N", "fmt": "{:.0f}", "cap": 420.0},
+}
+
+_PROGRAM_SAFETY = {
+    "Mill default (physics twin)": {
+        "regime": "A–B",
+        "note": "Built-in twin · 3000 rpm · 0.12 mm/tooth · ap 1 mm.",
+        "peaks": {"ra": 0.85, "vb": 0.16, "rate": 9.0, "temp": 42.0, "vib": 0.55, "force": 290.0},
+    },
+    "01_stable_finish.nc": {
+        "regime": "A",
+        "note": "Light finish · high rpm · Z = −0.4 mm.",
+        "peaks": {"ra": 0.55, "vb": 0.08, "rate": 4.0, "temp": 36.0, "vib": 0.35, "force": 200.0},
+    },
+    "02_face_rough.nc": {
+        "regime": "B",
+        "note": "Raster face mill · high MRR · Z = −1.6 mm.",
+        "peaks": {"ra": 0.95, "vb": 0.18, "rate": 11.0, "temp": 46.0, "vib": 0.65, "force": 340.0},
+    },
+    "03_closed_pocket.nc": {
+        "regime": "A–B",
+        "note": "Pocket + island · medium depth.",
+        "peaks": {"ra": 0.80, "vb": 0.14, "rate": 8.0, "temp": 41.0, "vib": 0.50, "force": 280.0},
+    },
+    "04_deep_slot.nc": {
+        "regime": "B–C",
+        "note": "Long slot · Z = −3.0 mm · high force.",
+        "peaks": {"ra": 1.10, "vb": 0.20, "rate": 13.0, "temp": 50.0, "vib": 0.75, "force": 380.0},
+    },
+    "05_sharp_corners.nc": {
+        "regime": "B–C",
+        "note": "Square spiral · many 90° corners · chatter-like vib.",
+        "peaks": {"ra": 1.15, "vb": 0.19, "rate": 12.0, "temp": 47.0, "vib": 0.90, "force": 330.0},
+    },
+    "06_circular_boss.nc": {
+        "regime": "A",
+        "note": "G2 arc rings · smoother force than sharp corners.",
+        "peaks": {"ra": 0.70, "vb": 0.12, "rate": 7.0, "temp": 40.0, "vib": 0.45, "force": 250.0},
+    },
+    "07_stepdown_rough.nc": {
+        "regime": "B",
+        "note": "Three Z levels · wear/temp rise with depth.",
+        "peaks": {"ra": 1.00, "vb": 0.22, "rate": 12.0, "temp": 49.0, "vib": 0.70, "force": 360.0},
+    },
+}
+
+_REGIME_MARGIN = {0: 1.00, 1: 1.08, 2: 1.16, 3: 1.22}
+
+
+def _round_barrier(key: str, value: float) -> float:
+    if key == "vb":
+        return float(f"{value:.3f}")
+    if key in {"ra", "vib"}:
+        return float(f"{value:.2f}")
+    if key in {"rate", "temp"}:
+        return float(f"{value:.1f}")
+    return float(f"{value:.0f}")
+
+
+def recommended_barriers(program_name: str, regime_id: int = 0, live: dict | None = None) -> dict:
+    """Desired max / hard stop for a healthy run. A bad cut must still be able to go red."""
+    spec = _PROGRAM_SAFETY.get(program_name) or _PROGRAM_SAFETY["Mill default (physics twin)"]
+    margin = _REGIME_MARGIN.get(int(regime_id), 1.08)
+    rows = {}
+    for key, meta in _BARRIER_CAPS.items():
+        peak = float(spec["peaks"][key])
+        desired = min(peak * 1.12 * margin, meta["cap"] * 0.88)
+        hard = min(max(peak * 1.28 * margin, desired * 1.10), meta["cap"])
+        if hard <= desired:
+            hard = min(desired * 1.12, meta["cap"])
+        rows[key] = {
+            "label": meta["label"],
+            "unit": meta["unit"],
+            "fmt": meta["fmt"],
+            "desired": _round_barrier(key, desired),
+            "hard": _round_barrier(key, hard),
+            "typical": _round_barrier(key, peak),
+        }
+    return {
+        "program": program_name,
+        "regime": spec["regime"],
+        "note": spec["note"],
+        "rows": rows,
+    }
+
+
+def _live_peaks_from_history() -> dict | None:
+    hist = st.session_state.get("history") or {}
+    if not hist.get("t"):
+        return None
+    peaks = {}
+    for key, hist_key in (("ra", "ra"), ("vb", "vb"), ("rate", "rate"), ("temp", "temp"), ("vib", "vib"), ("force", "force")):
+        series = list(hist.get(hist_key) or [])
+        if series:
+            peaks[key] = float(max(series))
+    return peaks or None
+
+
+def _show_safety_barriers(program_name: str, regime_id: int = 0, live_now: dict | None = None) -> None:
+    rec = recommended_barriers(program_name, regime_id)
+    rows = rec["rows"]
+    st.markdown("**Safety barriers for this G-code**")
+    st.caption(
+        f"{rec['note']} Typical cutting regime **{rec['regime']}**. "
+        "These values keep a *healthy* pass green. A rough / deep / chatter cut must still go "
+        "**RED ALERT** and hard-stop if a live value crosses Desired max / Hard stop. "
+        "Software Hold is not a certified e-stop."
+    )
+    table = {
+        "Parameter": [rows[k]["label"] for k in _BARRIER_CAPS],
+        "Typical for this code": [rows[k]["fmt"].format(rows[k]["typical"]) + " " + rows[k]["unit"] for k in _BARRIER_CAPS],
+        "Set Desired max": [rows[k]["fmt"].format(rows[k]["desired"]) + " " + rows[k]["unit"] for k in _BARRIER_CAPS],
+        "Set Hard stop": [rows[k]["fmt"].format(rows[k]["hard"]) + " " + rows[k]["unit"] for k in _BARRIER_CAPS],
+    }
+    if live_now:
+        table["Now"] = [
+            "—"
+            if live_now.get(k) is None
+            else rows[k]["fmt"].format(float(live_now[k])) + " " + rows[k]["unit"]
+            for k in _BARRIER_CAPS
+        ]
+    st.table(table)
+    if st.button("Apply these barriers (stay green)", type="primary", width="stretch", key="apply_green_barriers_btn"):
+        st.session_state.pending_barriers = {
+            k: {"desired": rows[k]["desired"], "hard": rows[k]["hard"]} for k in _BARRIER_CAPS
+        }
+        st.session_state.apply_green_barriers = True
+        st.rerun()
 
 
 def _begin_run(cfg: dict, *, force_simulator: bool = False) -> None:
@@ -210,6 +535,7 @@ def _begin_run(cfg: dict, *, force_simulator: bool = False) -> None:
         st.session_state.stop_reason = ""
         st.session_state.override_count = 0
         st.session_state.cycle_started = False
+        st.session_state.stop_kind = ""
         st.session_state.running = True
     except Exception as exc:  # noqa: BLE001
         st.session_state.running = False
@@ -371,6 +697,7 @@ def _write_stop_pdf(record: dict | None) -> None:
         st.session_state.stop_pdf_bytes = pdf
         st.session_state.stop_pdf_name = path.name
         st.session_state.stop_pdf_path = str(path)
+        st.session_state.stop_pdf_lang = "complete" if _record_is_complete(rec) else "incident"
     except Exception:
         st.session_state.stop_pdf_bytes = None
         st.session_state.stop_pdf_name = None
@@ -381,19 +708,34 @@ def _show_stop_record() -> None:
     rec = st.session_state.get("stop_record")
     if not rec:
         return
-    if not st.session_state.get("stop_pdf_bytes"):
+    if not rec.get("stop_kind"):
+        rec["stop_kind"] = st.session_state.get("stop_kind") or _classify_stop(str(rec.get("reason") or ""))
+    clean = _record_is_complete(rec) or _is_safe_complete()
+    if clean:
+        rec["stop_kind"] = rec.get("stop_kind") or "complete"
+    lang = "complete" if clean else "incident"
+    if not st.session_state.get("stop_pdf_bytes") or st.session_state.get("stop_pdf_lang") != lang:
         _write_stop_pdf(rec)
     pdf_bytes = st.session_state.get("stop_pdf_bytes")
-    pdf_name = st.session_state.get("stop_pdf_name") or "stop_report.pdf"
-    st.markdown(
-        "<div class='pdf-box'><b>Stop-incident PDF is ready</b><br>"
-        "Download it for the problems that stopped the programme, the measured parameters at that instant, "
-        "and the measures that can be taken. A copy is also saved under data/stop_reports/.</div>",
-        unsafe_allow_html=True,
-    )
+    pdf_name = st.session_state.get("stop_pdf_name") or ("cycle_complete.pdf" if clean else "stop_report.pdf")
+    if clean:
+        st.markdown(
+            "<div class='pdf-box'><b>Cycle-completion PDF is ready</b><br>"
+            "Machining finished without any problems. This is not a stop incident. "
+            "Download the sheet for the end-of-cut pose and the predicted values. "
+            "A copy is also saved under data/stop_reports/.</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            "<div class='pdf-box'><b>Stop-incident PDF is ready</b><br>"
+            "Download it for the problems that stopped the programme, the measured parameters at that instant, "
+            "and the measures that can be taken. A copy is also saved under data/stop_reports/.</div>",
+            unsafe_allow_html=True,
+        )
     if pdf_bytes:
         st.download_button(
-            "Download stop-incident PDF",
+            "Download cycle-completion PDF" if clean else "Download stop-incident PDF",
             data=pdf_bytes,
             file_name=pdf_name,
             mime="application/pdf",
@@ -404,8 +746,12 @@ def _show_stop_record() -> None:
         if path:
             st.caption(f"Also written to `{path}`")
     else:
-        st.warning("The stop PDF could not be built. The table below is still the logged snapshot.")
-    st.markdown("**Stop coordinate record**")
+        st.warning(
+            "The completion PDF could not be built. The table below is still the logged snapshot."
+            if clean
+            else "The stop PDF could not be built. The table below is still the logged snapshot."
+        )
+    st.markdown("**End-of-cut coordinate record**" if clean else "**Stop coordinate record**")
     st.table(
         {
             "Quantity": [
@@ -466,11 +812,14 @@ def halt_run(reason: str, *, freeze_mill: bool = True) -> None:
     limits = control.get("limits") if isinstance(control, dict) else None
     if limits:
         rec["limits"] = _limits_rows_for_pdf(limits)
+    rec["stop_kind"] = _classify_stop(reason)
     try:
         rec = write_stop_record(rec)
     except Exception:
         pass
     st.session_state.stop_record = rec
+    st.session_state.stop_kind = rec.get("stop_kind") or _classify_stop(reason)
+    st.session_state.stop_reason = reason
     _write_stop_pdf(rec)
     if st.session_state.source is not None:
         try:
@@ -490,18 +839,10 @@ def halt_run(reason: str, *, freeze_mill: bool = True) -> None:
     st.session_state.running = False
     st.session_state.stopped = True
     st.session_state.stop_reason = reason
+    st.session_state.stop_kind = _classify_stop(reason)
 
 
 def _mill_cycle_seconds() -> float:
-    for url in (f"http://127.0.0.1:8766/", FORGE_URL):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "BTP-monitor/1.0"})
-            html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "replace")
-            program = extract_gcode(html)
-            if program:
-                return max(sum(seg.duration_s for seg in compile_program(program)), 8.0)
-        except Exception:
-            continue
     return 35.0
 
 
@@ -509,25 +850,52 @@ def _follow_cycle_start(cfg: dict, source_choice: str) -> None:
     """Start/stop the local simulator with Cycle start / program end on the CNC laptop."""
     if source_choice == "serial":
         return
+    mill = bridge_status()
     sig = read_cycle_signal(str(cfg["acquisition"].get("http_url") or FORGE_URL))
-    now = bool(sig.get("ok") and sig.get("running"))
+    now = bool(sig.get("ok") and sig.get("running")) or bool(mill.get("want_start"))
     prev = bool(st.session_state.get("cycle_sig_running"))
+    if now:
+        st.session_state.cycle_last_run_t = time.time()
     if now and not prev and not st.session_state.running:
-        _begin_run(cfg, force_simulator=True)
+        program = _read_test_gcode(str(st.session_state.get("test_gcode") or ""))
+        if program:
+            cfg["gcode_program"] = program
+            _begin_run(cfg)
+        else:
+            _begin_run(cfg, force_simulator=True)
         st.session_state.cycle_started = True
         st.session_state.stopped = False
+        st.session_state.stop_kind = ""
         st.session_state.cycle_t0 = time.time()
         st.session_state.cycle_limit_s = _mill_cycle_seconds()
         st.session_state.stop_xyz = None
     elif st.session_state.get("cycle_started") and st.session_state.running:
-        timed_out = False
         t0 = st.session_state.get("cycle_t0")
-        limit = st.session_state.get("cycle_limit_s")
-        if t0 and limit:
-            timed_out = (time.time() - t0) >= (float(limit) + 1.2)
-        if (not now) or timed_out:
-            halt_run("Machining complete on CNC", freeze_mill=False)
-            st.session_state.cycle_started = False
+        elapsed = (time.time() - float(t0)) if t0 else 0.0
+        limit = float(st.session_state.get("cycle_limit_s") or 35.0)
+        mill_really_ran = elapsed >= 12.0
+        pose = st.session_state.get("mill_xyz") or {}
+        if not _looks_origin(pose):
+            mill_really_ran = True
+        src_name = getattr(st.session_state.source, "name", "")
+        timed_out = src_name not in {"simulator"} and mill_really_ran and elapsed >= (limit + 2.0)
+        mill_off = (
+            mill_really_ran
+            and (not now)
+            and (not mill.get("want_start"))
+            and elapsed >= 12.0
+        )
+        if mill_off or timed_out:
+            problem = _problem_stop_reason()
+            if problem:
+                halt_run(problem)
+                st.session_state.cycle_started = False
+            elif src_name == "simulator":
+                # Physics twin must keep running so wear/Ra can still raise RED ALERT / hard-stop.
+                pass
+            else:
+                halt_run("Machining complete on CNC — no safety barrier was crossed", freeze_mill=False)
+                st.session_state.cycle_started = False
     st.session_state.cycle_sig_running = now
 
 
@@ -562,12 +930,16 @@ def init_state() -> None:
         "override_count": 0,
         "cycle_started": False,
         "cycle_sig_running": False,
+        "cycle_last_run_t": None,
         "mill_xyz": {"x": None, "y": None, "z": None},
         "stop_xyz": None,
         "stop_record": None,
         "stop_pdf_bytes": None,
         "stop_pdf_name": None,
         "stop_pdf_path": None,
+        "apply_green_barriers": False,
+        "pending_barriers": None,
+        "stop_kind": "",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -577,6 +949,13 @@ def init_state() -> None:
 def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     init_state()
+    if st.session_state.get("apply_green_barriers"):
+        pending = st.session_state.get("pending_barriers") or {}
+        for key, pair in pending.items():
+            st.session_state[f"{key}_set"] = pair["desired"]
+            st.session_state[f"{key}_hard"] = pair["hard"]
+        st.session_state.apply_green_barriers = False
+        st.session_state.pending_barriers = None
     cfg = load_config(str(ROOT / "config.yaml"))
     if not MONITOR.is_ready():
         with st.spinner("Training GMM + wear/temperature models on simulated milling runs..."):
@@ -592,25 +971,37 @@ def main() -> None:
     st.sidebar.markdown("### Machine link")
     source_options = ["simulator", "serial", "http"]
     default_source = cfg["acquisition"].get("source", "simulator")
-    if _on_cloud():
+    if _on_cloud() and not _http_mill_live():
         default_source = "simulator"
+    elif _http_mill_live() and _paired_mill_url():
+        default_source = "http"
     source_choice = st.sidebar.selectbox(
         "Data source",
         source_options,
         index=source_options.index(default_source) if default_source in source_options else 0,
         key="data_source_restore",
-        help="http = other laptop's ForgeMill (Vercel URL). simulator = built-in twin. serial = Arduino.",
+        help="http = ForgeMill hooked mill (HTTP). simulator = built-in twin. serial = Arduino.",
     )
-    if _on_cloud() and source_choice == "http":
-        st.sidebar.caption("Cloud host has no local mill bridge — using the physics twin unless you keep simulator.")
+    if _on_cloud() and source_choice == "http" and not _http_mill_live():
+        st.sidebar.caption("Cloud host has no mill URL — set FORGEMILL_URL or keep simulator.")
     com_port = st.sidebar.text_input("Serial port", cfg["acquisition"].get("serial_port", "COM3"))
     baud = st.sidebar.number_input("Baud rate", value=int(cfg["acquisition"].get("serial_baud", 115200)), step=100)
     http_url = st.sidebar.text_input(
-        "Online CNC URL",
-        cfg["acquisition"].get("http_url", FORGE_URL),
+        "ForgeMill HTTP URL",
+        _forge_http_url(cfg["acquisition"].get("http_url")),
         key="cnc_url_restore",
-        help="ForgeMill on the other laptop. This dashboard does not display that mill.",
+        help="Local hooked mill. Default http://127.0.0.1:8766/ is shown inside this monitor.",
     )
+    http_url = _forge_http_url(http_url)
+    if http_url:
+        os.environ["FORGEMILL_URL"] = http_url.rstrip("/")
+    st.sidebar.selectbox(
+        "Test G-code (ML)",
+        _test_gcode_files(),
+        key="test_gcode",
+        help="Pick a different NC program, then Cycle start. ForgeMill and the ML twin both follow that toolpath.",
+    )
+    st.sidebar.caption("Programs are in the `programs/` folder. Default = built-in physics twin.")
 
     st.sidebar.markdown("### Manual settings")
     st.sidebar.caption("Type the process values and the limits you want. All of these are used — there is no extra “use this limit” switch.")
@@ -681,8 +1072,13 @@ def main() -> None:
 
     cols = st.sidebar.columns(2)
     if cols[0].button("Start run", type="primary", width="stretch"):
-        _begin_run(cfg)
+        if source_choice == "http" and _http_mill_live():
+            _start_http_cycle(cfg)
+        else:
+            _begin_run(cfg)
     if cols[1].button("Stop", width="stretch"):
+        if source_choice == "http" and _http_mill_live():
+            bridge_event("want_stop")
         halt_run("operator stop")
 
     shown_source = (
@@ -705,22 +1101,32 @@ def main() -> None:
     with title_r:
         st.write("")
         _refresh_button("refresh_main")
-        if not st.session_state.running:
-            if st.button("▶ Start run", width="stretch", key="main_start"):
-                _begin_run(cfg)
-            if st.button("Start simulator", width="stretch", key="main_sim_start"):
-                _begin_run(cfg, force_simulator=True)
-        else:
-            if st.button("■ Stop", width="stretch", key="main_stop"):
-                halt_run("operator stop")
+        if source_choice != "http":
+            if not st.session_state.running:
+                if st.button("▶ Start run", width="stretch", key="main_start"):
+                    _begin_run(cfg)
+                if st.button("Start simulator", width="stretch", key="main_sim_start"):
+                    _begin_run(cfg, force_simulator=True)
+            else:
+                if st.button("■ Stop", width="stretch", key="main_stop"):
+                    halt_run("operator stop")
 
-    if source_choice != "serial" and not _on_cloud():
+    mill_http = source_choice == "http" and _http_mill_live()
+    if mill_http:
         st.caption(
-            "Press **Cycle start** on the CNC laptop. This page auto-starts the milling simulator "
-            "and shows Ra, wear, temperature, vibration and hard-stop status live. "
-            "It stops when you press Hold/Stop or the cycle ends. Do not press Start run."
+            "Data source is **http**. Give Cycle start / Hold / Stop **on this monitor**. "
+            "The signal dashboard below is the integrity monitor (Ra, wear, temperature, vibration, hard-stop)."
         )
-    elif _on_cloud():
+        _http_mill_commands(cfg)
+        with st.expander("ForgeMill machine view", expanded=False):
+            _show_forgemill_http(http_url)
+    elif source_choice != "serial" and not _on_cloud():
+        st.caption(
+            "Press **Cycle start** on the CNC mill. This page auto-starts the milling simulator "
+            "and shows Ra, wear, temperature, vibration and hard-stop status live. "
+            "It stops when you press Hold/Stop or the cycle ends."
+        )
+    elif _on_cloud() and not mill_http:
         st.caption(
             "Cloud demo: press **Start simulator**. Ra, wear, temperature, vibration and hard-stop "
             "run on the physics twin. Software Hold is not a certified e-stop. Simulated labels are not laboratory results."
@@ -729,7 +1135,7 @@ def main() -> None:
     if st.session_state.error:
         st.error(st.session_state.error)
 
-    if not _on_cloud():
+    if _http_mill_live():
         _follow_cycle_start(cfg, source_choice)
 
     if st.session_state.running and st.session_state.source is not None:
@@ -806,7 +1212,12 @@ def main() -> None:
                 if lim.key == "ra":
                     ra_eta = eta
                 frac = (lim.value / lim.stop_limit) if lim.stop_limit > 0 else 0.0
-                approaching = frac >= 0.85 or (eta is not None and eta <= 8.0)
+                over_desired = lim.value > lim.setpoint
+                approaching = (
+                    over_desired
+                    or frac >= 0.70
+                    or (eta is not None and eta <= 12.0)
+                )
                 if approaching and lim.value < lim.stop_limit:
                     alerts.append(
                         {"label": lim.label, "eta_s": eta, "value": lim.value, "stop": lim.stop_limit, "frac": frac}
@@ -848,7 +1259,14 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
             if msg.startswith("Cycle stop"):
-                halt_run(msg)
+                problem = _problem_stop_reason()
+                if problem:
+                    halt_run(problem)
+                else:
+                    halt_run(
+                        "Machining complete on CNC — no safety barrier was crossed",
+                        freeze_mill=False,
+                    )
             else:
                 st.session_state.running = False
                 st.session_state.error = f"Data link failed: {exc}"
@@ -856,25 +1274,31 @@ def main() -> None:
     result = st.session_state.latest
     if result is None:
         if st.session_state.get("stopped"):
-            st.markdown(
-                "<div class='alert-red'><b>STOPPED</b><br>"
-                f"{st.session_state.get('stop_reason') or 'Programme stopped.'}<br>"
-                "Download the stop-incident PDF below.</div>",
-                unsafe_allow_html=True,
-            )
+            if _is_safe_complete():
+                st.markdown(
+                    "<div class='alert-green'><b>GREEN ALERT — CYCLE COMPLETE, NO PROBLEM</b><br>"
+                    f"{st.session_state.get('stop_reason') or 'Programme finished.'}<br>"
+                    "Safety barriers were not crossed. You can Cycle start again with the same limits.</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    "<div class='alert-red'><b>RED ALERT — STOPPED</b><br>"
+                    f"{st.session_state.get('stop_reason') or 'Programme stopped.'}<br>"
+                    "Download the stop-incident PDF below.</div>",
+                    unsafe_allow_html=True,
+                )
             _show_mill_xyz()
             _show_stop_record()
             return
         if source_choice == "http":
-            mill = f"http://{_lan_ip()}:8766/"
             st.info(
-                f"Waiting for **Cycle start**. On the CNC laptop open **{mill}**. "
-                "Leave this page open. When you press Cycle start, the simulator starts here "
-                "and you will see live readings, plots and hard-stop results until the cycle ends."
+                "HTTP mill is connected on this page. Press **Cycle start** in **Mill commands** above. "
+                "ForgeMill will run, and readings appear here until Hold / Stop / M30."
             )
             _show_mill_xyz()
-            time.sleep(max(cfg["dashboard"]["refresh_ms"] / 1000.0, 0.35))
-            st.rerun()
+            _show_safety_barriers(str(st.session_state.get("test_gcode") or "Mill default (physics twin)"))
+            return
         st.info(
             "Click **▶ Start run**, or **Start simulator** for a local twin with no CNC."
         )
@@ -898,7 +1322,17 @@ def main() -> None:
     ra_true = result.frame.true_ra_um
     vb_true = result.frame.true_vb_mm
 
-    if alerts or st.session_state.get("stopped"):
+    if st.session_state.get("stopped") and _is_safe_complete() and not result.degraded:
+        held = st.session_state.get("stop_xyz") or st.session_state.get("mill_xyz") or {}
+        st.markdown(
+            "<div class='alert-green'><b>GREEN ALERT — CYCLE COMPLETE, NO PROBLEM</b><br>"
+            f"{st.session_state.get('stop_reason') or 'Programme finished.'}<br>"
+            "Safety barriers were not crossed. You can Cycle start again with the same limits. "
+            f"End pose X {_fmt_axis(held.get('x'))} · Y {_fmt_axis(held.get('y'))} · Z {_fmt_axis(held.get('z'))}."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    elif alerts or st.session_state.get("stopped") or result.degraded:
         lines = []
         for a in alerts:
             lines.append(
@@ -915,7 +1349,10 @@ def main() -> None:
                 f"Y {_fmt_axis(held.get('y'))} · "
                 f"Z {_fmt_axis(held.get('z'))}"
             )
-            lines.append("Download the stop-incident PDF below — why it stopped, values at stop, and measures to take.")
+            if not _is_safe_complete():
+                lines.append("Download the stop-incident PDF below — why it stopped, values at stop, and measures to take.")
+        elif not lines and result.degraded:
+            lines.append("Surface integrity is degraded (Ra or VB over specification). Hard stop is armed.")
         timer = _fmt_eta(soonest_eta if soonest_eta is not None else ra_eta)
         headline = (
             "STOPPED"
@@ -924,6 +1361,16 @@ def main() -> None:
         )
         st.markdown(
             f"<div class='alert-red'><b>{headline}</b><br>" + "<br>".join(lines) + "</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        regime_name = result.regime.name.split("—")[0].strip()
+        st.markdown(
+            f"<div class='alert-green'><b>GREEN ALERT — NO PROBLEM</b><br>"
+            f"All safety barriers are OK. Cutting regime is <b>{regime_name}</b> "
+            f"({result.regime.name.split('—')[-1].strip() if '—' in result.regime.name else result.regime.name}). "
+            f"Keep Desired max / Hard stop on the recommended values for this G-code to stay green. "
+            f"Software Hold is not a certified e-stop.</div>",
             unsafe_allow_html=True,
         )
 
@@ -947,6 +1394,19 @@ def main() -> None:
     m2.metric("Ra used for stop/control", f"{control_ra:.2f} μm", f"desired {ra_set:.2f} · hard stop {ra_hard:.2f}")
     m3.metric("Timer to Ra hard stop", _fmt_eta(ra_eta), "also stops at M30 when the CNC program ends")
     m4.metric("ML predicted Ra", f"{fc.predicted_ra_um:.2f} μm", "not used for the stop if true Ra exists")
+
+    _show_safety_barriers(
+        str(st.session_state.get("test_gcode") or "Mill default (physics twin)"),
+        result.regime.regime_id,
+        {
+            "ra": control_ra,
+            "vb": tool.vb_mm,
+            "rate": tool.wear_rate_um_s,
+            "temp": tool.temperature_c,
+            "vib": result.features.vib_rms,
+            "force": result.features.force_rms,
+        },
+    )
 
     a1, a2, a3, a4 = st.columns(4)
     rul = getattr(tool, "remaining_life_s", None)
@@ -1058,18 +1518,14 @@ def main() -> None:
 
 
 _ARCHITECTURE_MD = """
-This page is the **integrity monitor only**. The CNC mill stays on the other laptop.
+Set **Data source = http**. The hooked ForgeMill is loaded in this monitor at
+**http://127.0.0.1:8766/**.
 
-ForgeMill on Vercel has no Cycle-start API (it is only a browser page). This project
-injects the hook itself by serving the same mill at **http://THIS-PC:8766/**.
+**Then, on this monitor**, press **Cycle start**. The mill follows that command.
+**Hold** and **Stop** are also given here. The live Ra / VB / temperature / vibration
+panel starts with Cycle start and stops at Hold, Stop, M30 or a typed hard-stop.
 
-**Then**  
-Other laptop (same Wi‑Fi): open that hooked mill URL. Press **Cycle start**.  
-This page auto-starts the **simulator** (no Start run) so you see live readings here.  
-During the cut it checks Ra / VB / temp / vibration against hard-stop.  
-It stops when the cycle stops (Hold, Stop) or when a hard-stop is exceeded.
-
-Do not treat software STOP as a certified CNC e-stop.
+Do not treat software Hold / Stop as a certified CNC e-stop.
 """
 
 

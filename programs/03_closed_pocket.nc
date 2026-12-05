@@ -1,0 +1,26 @@
+(Al6061 closed pocket + inner island — 10 mm cutter)
+(Expect Regime A/B: mixed contour, medium depth)
+G21 G90 G17 G94
+G0 Z15
+M3 S4200
+G0 X14 Y10
+G0 Z5
+G1 Z-2.0 F240
+G1 X76 F720
+G2 X80 Y14 R4
+G1 Y46
+G2 X76 Y50 R4
+G1 X14
+G2 X10 Y46 R4
+G1 Y14
+G2 X14 Y10 R4
+G0 Z2
+G0 X24 Y20
+G1 Z-1.2 F220
+G1 X66
+G1 Y40
+G1 X24
+G1 Y20
+G0 Z15
+M5
+M30

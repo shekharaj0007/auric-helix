@@ -26,6 +26,7 @@ OUT_DIR = ROOT / "data" / "stop_reports"
 NAVY = colors.HexColor("#0B1F3A")
 GOLD = colors.HexColor("#C9A227")
 RED = colors.HexColor("#9B2C2C")
+GREEN = colors.HexColor("#1F6B45")
 INK = colors.HexColor("#1C242E")
 
 
@@ -38,19 +39,53 @@ def _f(v, fmt="{:.3g}", dash="—"):
         return str(v)
 
 
+def is_clean_complete(record: dict) -> bool:
+    """True when the programme ended with no safety-barrier trip."""
+    kind = str(record.get("stop_kind") or "")
+    reason = str(record.get("reason") or "").lower()
+    if kind == "hard_stop" or "hard stop" in reason or "automatic hard" in reason:
+        return False
+    if kind == "operator" or "operator hold" in reason or "operator stop" in reason:
+        return False
+    return (
+        kind == "complete"
+        or "machining complete" in reason
+        or "no safety barrier" in reason
+        or "m30" in reason
+        or "program end" in reason
+        or "program complete" in reason
+        or reason.startswith("cycle stop")
+    )
+
+
 def diagnose(record: dict) -> tuple[list[str], list[str]]:
     """Problems that caused / accompanied the stop, and actions to take."""
+    if is_clean_complete(record):
+        findings = [
+            "Machining is complete without any problems.",
+            "The CNC programme ended normally (M30 / cycle end). No typed safety barrier was crossed.",
+            "This is not a Hold, not a hard-stop, and not a surface-integrity failure.",
+            "The green barriers set for this G-code remained OK through the cut.",
+        ]
+        actions = [
+            "The plate may be unloaded and inspected as a completed pass.",
+            "You may Cycle start again with the same Desired max / Hard stop values.",
+            "Optional: if this is a lab coupon, still measure Ra on a profilometer later — the dashboard values are a model, not a stylus reading.",
+            "Software Hold is not a certified Category-0/1 e-stop. A licensed operator owns the real machine.",
+            "Numbers from the physics simulator are not profilometer / microscope laboratory results until labels are measured.",
+        ]
+        return findings, actions
+
     reason = str(record.get("reason") or "")
     problems: list[str] = []
     actions: list[str] = []
     low = reason.lower()
 
-    if "machining complete" in low or "m30" in low or "cycle" in low:
+    if "machining complete" in low or "m30" in low:
         problems.append(
-            "The CNC programme ended (Cycle stop / M30 / Hold). This is a normal programme end, "
+            "The CNC programme ended (Cycle stop / M30). This is a normal programme end, "
             "not necessarily a surface-integrity failure."
         )
-        actions.append("Inspect the last pass visually. If Regime C or D was showing, measure Ra on a profilometer.")
     if "hard stop" in low or "halted automatically" in low:
         problems.append("A typed physical hard-stop limit was crossed. The supervisor requested software Hold.")
     if "roughness" in low or " ra" in low:
@@ -170,6 +205,7 @@ def _styles():
         "h": ParagraphStyle("h", parent=base["Heading2"], fontName="Times-Bold", fontSize=12, textColor=NAVY, spaceBefore=10, spaceAfter=6),
         "body": ParagraphStyle("b", parent=base["Normal"], fontName="Times-Roman", fontSize=10, leading=14, alignment=TA_JUSTIFY, textColor=INK, spaceAfter=6),
         "warn": ParagraphStyle("w", parent=base["Normal"], fontName="Times-Bold", fontSize=10, textColor=RED, alignment=TA_LEFT, spaceAfter=8),
+        "ok": ParagraphStyle("ok", parent=base["Normal"], fontName="Times-Bold", fontSize=10, textColor=GREEN, alignment=TA_LEFT, spaceAfter=8),
         "small": ParagraphStyle("sm", parent=base["Normal"], fontName="Times-Italic", fontSize=8, textColor=INK, alignment=TA_CENTER, spaceBefore=12),
         "cell": ParagraphStyle("c", parent=base["Normal"], fontName="Times-Roman", fontSize=9, leading=12, textColor=INK),
     }
@@ -201,6 +237,7 @@ def _table(rows: list[list[str]], col_w=None):
 
 def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
     extra = extra or {}
+    clean = is_clean_complete(record)
     problems, actions = diagnose(record)
     styles = _styles()
     buf = BytesIO()
@@ -211,14 +248,26 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         rightMargin=18 * mm,
         topMargin=16 * mm,
         bottomMargin=16 * mm,
-        title="CNC stop incident report",
+        title="CNC cycle completion report" if clean else "CNC stop incident report",
         author="IIT Patna B.Tech machining integrity monitor",
     )
     story = []
     story.append(Paragraph("Department of Mechanical Engineering · Indian Institute of Technology Patna", styles["sub"]))
-    story.append(Paragraph("CNC Milling Stop / Hold Incident Report", styles["title"]))
-    story.append(Paragraph("Physics-informed multimodal integrity monitor · Al 6061 end milling", styles["sub"]))
-    story.append(Paragraph(f"<b>Stop reason:</b> {record.get('reason') or '—'}", styles["warn"]))
+    if clean:
+        story.append(Paragraph("CNC Milling Cycle Completion Report", styles["title"]))
+        story.append(Paragraph("Physics-informed multimodal integrity monitor · Al 6061 end milling", styles["sub"]))
+        story.append(
+            Paragraph(
+                "<b>Outcome:</b> Machining is complete without any problems. "
+                "No safety barrier was crossed.",
+                styles["ok"],
+            )
+        )
+        story.append(Paragraph(f"<b>Detail:</b> {record.get('reason') or 'Programme ended (M30).'}", styles["body"]))
+    else:
+        story.append(Paragraph("CNC Milling Stop / Hold Incident Report", styles["title"]))
+        story.append(Paragraph("Physics-informed multimodal integrity monitor · Al 6061 end milling", styles["sub"]))
+        story.append(Paragraph(f"<b>Stop reason:</b> {record.get('reason') or '—'}", styles["warn"]))
     story.append(
         Paragraph(
             f"Time (UTC): {record.get('timestamp_utc') or datetime.now(timezone.utc).isoformat(timespec='seconds')} "
@@ -228,14 +277,24 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         )
     )
 
-    story.append(Paragraph("1. Where the machine stopped", styles["h"]))
-    story.append(
-        Paragraph(
-            "These coordinates are the DRO pose at Hold / hard-stop. They are not a return-to-origin. "
-            "Use them to find the feature on the plate that was being cut when the warning fired.",
-            styles["body"],
+    if clean:
+        story.append(Paragraph("1. Where the tool finished", styles["h"]))
+        story.append(
+            Paragraph(
+                "These coordinates are the DRO pose at the end of the programme (M30 / cycle end). "
+                "The machine was not held for a safety trip. This is a completed cut, not a stop incident.",
+                styles["body"],
+            )
         )
-    )
+    else:
+        story.append(Paragraph("1. Where the machine stopped", styles["h"]))
+        story.append(
+            Paragraph(
+                "These coordinates are the DRO pose at Hold / hard-stop. They are not a return-to-origin. "
+                "Use them to find the feature on the plate that was being cut when the warning fired.",
+                styles["body"],
+            )
+        )
     story.append(
         _table(
             [
@@ -250,7 +309,17 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         )
     )
 
-    story.append(Paragraph("2. What went wrong (diagnosis)", styles["h"]))
+    if clean:
+        story.append(Paragraph("2. Outcome of this cycle", styles["h"]))
+        story.append(
+            Paragraph(
+                "Do not read this sheet as a stop incident. The programme finished. "
+                "Safety barriers stayed green.",
+                styles["body"],
+            )
+        )
+    else:
+        story.append(Paragraph("2. What went wrong (diagnosis)", styles["h"]))
     story.append(
         ListFlowable(
             [ListItem(Paragraph(p, styles["body"]), leftIndent=8) for p in problems],
@@ -258,18 +327,29 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         )
     )
 
-    story.append(Paragraph("3. Measured / predicted parameters at stop", styles["h"]))
-    story.append(
-        Paragraph(
-            "Live Ra on the dashboard is a <b>prediction</b> unless a profilometer value was typed. "
-            "VB is a model of flank wear, not a microscope photograph, until a lab campaign is logged.",
-            styles["body"],
+    if clean:
+        story.append(Paragraph("3. Measured / predicted parameters at end of cut", styles["h"]))
+        story.append(
+            Paragraph(
+                "Values below are the last window of the completed cycle. "
+                "Live Ra is a <b>prediction</b> unless a profilometer value was typed. "
+                "VB is a model of flank wear, not a microscope photograph.",
+                styles["body"],
+            )
         )
-    )
+    else:
+        story.append(Paragraph("3. Measured / predicted parameters at stop", styles["h"]))
+        story.append(
+            Paragraph(
+                "Live Ra on the dashboard is a <b>prediction</b> unless a profilometer value was typed. "
+                "VB is a model of flank wear, not a microscope photograph, until a lab campaign is logged.",
+                styles["body"],
+            )
+        )
     story.append(
         _table(
             [
-                ["Quantity", "Value at stop", "What it means"],
+                ["Quantity", "Value at end of cut" if clean else "Value at stop", "What it means"],
                 ["Ra (mean roughness)", f"{_f(record.get('ra_um'), '{:.2f}')} µm", "B.Tech surface-integrity proxy"],
                 ["Rq (RMS roughness)", f"{_f(record.get('rq_um'), '{:.2f}')} µm", "ISO RMS height"],
                 ["Rz (ten-point)", f"{_f(record.get('rz_um'), '{:.2f}')} µm", "Peak-to-valley family"],
@@ -296,14 +376,19 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
 
     limits = extra.get("limits") or record.get("limits")
     if limits:
-        story.append(Paragraph("4. Operator limits versus values at stop", styles["h"]))
+        story.append(
+            Paragraph(
+                "4. Operator limits versus values at end of cut" if clean else "4. Operator limits versus values at stop",
+                styles["h"],
+            )
+        )
         rows = [["Parameter", "Now", "Desired max", "Hard stop", "State"]]
         for lim in limits:
             rows.append([str(x) for x in lim])
         story.append(_table(rows, [38 * mm, 32 * mm, 32 * mm, 32 * mm, 28 * mm]))
 
     contrib = extra.get("contributions") or record.get("contributions")
-    if contrib:
+    if contrib and not clean:
         story.append(Paragraph("5. Why the model was worried (feature contributions)", styles["h"]))
         crows = [["Feature", "Relative contribution (%)"]]
         for k, v in list(contrib.items())[:8]:
@@ -311,11 +396,11 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         story.append(_table(crows, [110 * mm, 60 * mm]))
 
     rec_txt = extra.get("recommendation") or record.get("recommendation")
-    if rec_txt:
+    if rec_txt and not clean:
         story.append(Paragraph("6. Monitor recommendation at the instant of stop", styles["h"]))
         story.append(Paragraph(str(rec_txt), styles["body"]))
 
-    story.append(Paragraph("7. Measures that can be taken", styles["h"]))
+    story.append(Paragraph("5. After a completed cycle" if clean else "7. Measures that can be taken", styles["h"]))
     story.append(
         ListFlowable(
             [ListItem(Paragraph(a, styles["body"]), leftIndent=8) for a in actions],
@@ -323,17 +408,29 @@ def build_stop_pdf(record: dict, extra: dict | None = None) -> bytes:
         )
     )
 
-    story.append(Paragraph("8. How to read this report", styles["h"]))
-    story.append(
-        Paragraph(
-            "This PDF is an incident sheet for the operator and the examiner. It records the DRO pose, "
-            "the predicted texture family (Ra, Rq, Rz, Rt), tool state, and the physics residual. "
-            "It does not certify a Fanuc/Siemens e-stop, and it does not replace a stylus roughness "
-            "measurement or a flank-wear photograph. If a laboratory campaign is booked, staple this "
-            "sheet to the job card together with the measured Ra and the VB photo.",
-            styles["body"],
+    story.append(Paragraph("6. How to read this report" if clean else "8. How to read this report", styles["h"]))
+    if clean:
+        story.append(
+            Paragraph(
+                "This PDF is a <b>cycle completion sheet</b>, not an incident report. "
+                "The cut ended because the G-code finished. No typed hard-stop was reached. "
+                "It still records the DRO pose and the predicted texture / tool state for the job card. "
+                "It does not certify a Fanuc/Siemens e-stop, and it does not replace a stylus roughness "
+                "measurement or a flank-wear photograph.",
+                styles["body"],
+            )
         )
-    )
+    else:
+        story.append(
+            Paragraph(
+                "This PDF is an incident sheet for the operator and the examiner. It records the DRO pose, "
+                "the predicted texture family (Ra, Rq, Rz, Rt), tool state, and the physics residual. "
+                "It does not certify a Fanuc/Siemens e-stop, and it does not replace a stylus roughness "
+                "measurement or a flank-wear photograph. If a laboratory campaign is booked, staple this "
+                "sheet to the job card together with the measured Ra and the VB photo.",
+                styles["body"],
+            )
+        )
     story.append(
         Paragraph(
             "IIT Patna  ·  B.Tech project  ·  Rajshekhar & Piyush Jatoliya  ·  Guide: Dr. Mahavir Singh  ·  "
@@ -349,6 +446,7 @@ def save_stop_pdf(record: dict, extra: dict | None = None) -> tuple[Path, bytes]
     pdf = build_stop_pdf(record, extra)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = OUT_DIR / f"stop_report_{stamp}.pdf"
+    prefix = "cycle_complete" if is_clean_complete(record) else "stop_report"
+    path = OUT_DIR / f"{prefix}_{stamp}.pdf"
     path.write_bytes(pdf)
     return path, pdf

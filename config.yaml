@@ -14,7 +14,7 @@ acquisition:
   window_seconds: 0.25
   serial_port: COM3
   serial_baud: 115200
-  http_url: https://temporary-speedy-azure-d4iojfc.vercel.app
+  http_url: http://127.0.0.1:8766/
 
 dashboard:
   refresh_ms: 400

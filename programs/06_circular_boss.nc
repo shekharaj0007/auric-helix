@@ -1,0 +1,20 @@
+(Al6061 circular contour — 10 mm cutter — G2 arcs with R)
+(Expect smoother force than sharp corners, test arc path)
+G21 G90 G17 G94
+G0 Z15
+M3 S5000
+G0 X90 Y50
+G0 Z4
+G1 Z-1.0 F300
+G2 X130 Y90 R40 F480
+G2 X90 Y130 R40
+G2 X50 Y90 R40
+G2 X90 Y50 R40
+G1 Z-1.8 F260
+G2 X120 Y80 R30 F400
+G2 X90 Y110 R30
+G2 X60 Y80 R30
+G2 X90 Y50 R30
+G0 Z15
+M5
+M30

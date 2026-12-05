@@ -23,9 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HOST = "0.0.0.0"
-PORT = 8766
+PORT = int(os.environ.get("PORT", "8766"))
 FORGE = "https://temporary-speedy-azure-d4iojfc.vercel.app"
-MONITOR = "http://127.0.0.1:8501"
+MONITOR = os.environ.get("MONITOR_URL", "http://127.0.0.1:8501").rstrip("/")
 NTFY = "https://ntfy.sh/btp-forgemill-raj-integrity"
 
 STATE = {
@@ -34,6 +34,7 @@ STATE = {
     "status": "idle",
     "want_stop": False,
     "want_hold": False,
+    "want_start": False,
     "seq": 0,
     "updated": 0.0,
     "detail": "Waiting for Cycle start",
@@ -41,6 +42,8 @@ STATE = {
     "y": None,
     "z": None,
     "frozen": False,
+    "gcode": "",
+    "gcode_seq": 0,
 }
 LOCK = threading.Lock()
 ASSET_CACHE: dict[str, tuple[bytes, str]] = {}
@@ -70,6 +73,7 @@ INJECT = r"""
   const DURATION = 35000;
   let millView = "iso";
   let sawRun = false;
+  let gcodeSeq = -1;
   const cycle = { mode: "idle", t0: 0, paused: 0, pts: [], x: 0, y: 0, z: 15 };
 
   const post = (cmd, extra) => {
@@ -338,7 +342,21 @@ INJECT = r"""
 
   setInterval(() => {
     fetch("/bridge/status").then((r) => r.json()).then((st) => {
-      if (st && (st.want_hold || st.want_stop) && cycle.mode === "run") holdCycle();
+      if (!st) return;
+      if (typeof st.gcode === "string" && st.gcode.length > 30 && st.gcode_seq !== gcodeSeq) {
+        gcodeSeq = st.gcode_seq;
+        const ta = document.querySelector("textarea");
+        if (ta) {
+          const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
+          if (desc && desc.set) desc.set.call(ta, st.gcode);
+          else ta.value = st.gcode;
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+          ta.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      if (st.want_start && cycle.mode !== "run" && cycle.mode !== "hold") startCycle();
+      if (st.want_hold && cycle.mode === "run") holdCycle();
+      if (st.want_stop && (cycle.mode === "run" || cycle.mode === "hold")) stopCycle();
     }).catch(() => {});
     if (cycle.mode === "run" || cycle.mode === "hold") {
       post("pose", Object.assign({ status: cycle.mode === "run" ? "CYCLE ON" : "FEED HOLD" }, xyzPayload()));
@@ -346,7 +364,6 @@ INJECT = r"""
   }, 250);
 
   requestAnimationFrame(advance);
-  setTimeout(startCycle, 800);
 })();
 </script>
 """
@@ -368,10 +385,10 @@ COCKPIT = f"""<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <div class="bar">Press <b>Cycle start</b> on the mill. The monitor on the right runs only during the cut and stops when the cycle stops.</div>
+  <div class="bar">Select <b>http</b> on the monitor, then give <b>Cycle start / Hold / Stop</b> there. This mill follows those commands.</div>
   <div class="grid">
     <iframe src="/mill" title="ForgeMill CNC"></iframe>
-    <iframe src="{MONITOR}" title="Integrity monitor"></iframe>
+    <iframe src="{MONITOR}/?embed=true" title="Integrity monitor"></iframe>
   </div>
 </body>
 </html>
@@ -387,7 +404,7 @@ def _num(value):
         return None
 
 
-def _apply_event(cmd: str, status: str = "", x=None, y=None, z=None) -> None:
+def _apply_event(cmd: str, status: str = "", x=None, y=None, z=None, program: str = "") -> None:
     cmd = (cmd or "").lower()
     status = (status or "").upper()
     with LOCK:
@@ -427,29 +444,52 @@ def _apply_event(cmd: str, status: str = "", x=None, y=None, z=None) -> None:
             STATE["want_hold"] = False
             STATE["frozen"] = False
             STATE["detail"] = "Cycle start"
+        elif cmd == "want_start":
+            STATE["want_start"] = True
+            STATE["want_hold"] = False
+            STATE["want_stop"] = False
+            STATE["running"] = True
+            STATE["status"] = "RUN"
+            STATE["frozen"] = False
+            STATE["detail"] = "Monitor requested Cycle start"
         elif cmd == "held" or cmd == "ack_hold":
             STATE["status"] = "HOLD"
             STATE["frozen"] = True
             STATE["running"] = False
             STATE["want_hold"] = False
             STATE["want_stop"] = False
+            STATE["want_start"] = False
             STATE["detail"] = "Held at current position"
         elif cmd in {"stop", "complete"}:
             STATE["running"] = False
             STATE["status"] = status or "IDLE"
             STATE["want_stop"] = False
             STATE["want_hold"] = False
+            STATE["want_start"] = False
             STATE["detail"] = "Cycle stopped" if cmd != "complete" else "Program complete (M30 / IDLE)"
-        elif cmd in {"want_stop", "want_hold"}:
+        elif cmd == "want_hold":
             STATE["want_hold"] = True
+            STATE["want_start"] = False
             STATE["want_stop"] = False
             STATE["detail"] = "Monitor requested feed-hold in place"
+        elif cmd == "want_stop":
+            STATE["want_stop"] = True
+            STATE["want_start"] = False
+            STATE["want_hold"] = False
+            STATE["detail"] = "Monitor requested cycle stop"
         elif cmd == "ack_stop":
             STATE["want_stop"] = False
             STATE["want_hold"] = False
+            STATE["want_start"] = False
             STATE["running"] = False
             STATE["status"] = "HOLD"
             STATE["frozen"] = True
+        elif cmd == "load_gcode":
+            text = (program or status or "").strip()
+            if text:
+                STATE["gcode"] = text
+                STATE["gcode_seq"] = int(STATE.get("gcode_seq") or 0) + 1
+                STATE["detail"] = "Loaded test G-code from monitor"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -490,6 +530,7 @@ class Handler(BaseHTTPRequestHandler):
             payload.get("x"),
             payload.get("y"),
             payload.get("z"),
+            str(payload.get("program") or ""),
         )
         with LOCK:
             body = json.dumps(STATE).encode("utf-8")
@@ -561,7 +602,8 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Frame-Options"] = "ALLOWALL"
             text = raw.decode("utf-8", "replace")
             incoming = self.headers.get("Host") or f"127.0.0.1:{PORT}"
-            text = text.replace(FORGE, f"http://{incoming}")
+            proto = "https" if os.environ.get("RENDER") or "onrender.com" in incoming else "http"
+            text = text.replace(FORGE, f"{proto}://{incoming}")
             text = re.sub(
                 r'(src="/_next/static/chunks/[^"]+\.js)"',
                 r'\1?btp=work1"',
@@ -600,7 +642,10 @@ class ExclusiveHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> None:
-    server = ExclusiveHTTPServer((HOST, PORT), Handler)
+    if os.environ.get("RENDER"):
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    else:
+        server = ExclusiveHTTPServer((HOST, PORT), Handler)
     print(f"Hooked ForgeMill:  http://127.0.0.1:{PORT}/", flush=True)
     print(f"Bridge API:        http://127.0.0.1:{PORT}/bridge/status", flush=True)
     server.serve_forever()
